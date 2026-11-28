@@ -3076,8 +3076,16 @@ async function personGray(source) {
   const gray = document.createElement('canvas');
   gray.width = source.width;
   gray.height = source.height;
-  gray.getContext('2d', { willReadFrequently: true })
-    .drawImage(result.segmentationMask, 0, 0, gray.width, gray.height);
+  const gctx = gray.getContext('2d', { willReadFrequently: true });
+  gctx.drawImage(result.segmentationMask, 0, 0, gray.width, gray.height);
+  const img = gctx.getImageData(0, 0, gray.width, gray.height);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = Math.round(d[i] * d[i + 3] / 255);
+    d[i] = d[i + 1] = d[i + 2] = v;
+    d[i + 3] = 255;
+  }
+  gctx.putImageData(img, 0, 0);
   return gray;
 }
 function colourGray(source, key, tolerance) {
