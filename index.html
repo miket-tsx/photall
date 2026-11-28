@@ -362,6 +362,8 @@ footer{background:var(--ink);color:var(--cream);padding:56px 0 28px;position:rel
 .cmp-line::after{content:"‹ ›";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:30px;height:30px;border-radius:50%;background:var(--lime);color:var(--ink);display:grid;place-items:center;font-size:13px;font-family:var(--sans);letter-spacing:2px;padding-left:3px}
 .cmp-label{position:absolute;top:10px;left:10px;font-family:var(--mono);font-size:8px;letter-spacing:.1em;text-transform:uppercase;background:rgba(20,20,18,.7);color:var(--cream);padding:4px 7px;border-radius:4px;z-index:3}
 .cmp-label.right{left:auto;right:10px}
+.hist{width:100%;height:58px;display:block;border:1px solid var(--line);border-radius:6px;background:#fbf8ef}
+.hist-tags{font-family:var(--mono);font-size:8px;letter-spacing:.07em;text-transform:uppercase;color:var(--ink-faint);margin-top:-9px;line-height:1.5}
 .cmp-range{display:flex;align-items:center;gap:10px;padding:0 4px}
 .cmp-range span{font-family:var(--mono);font-size:8.5px;letter-spacing:.07em;text-transform:uppercase;color:rgba(244,241,232,.4);white-space:nowrap}
 .ws-stage input[type="range"]::-webkit-slider-runnable-track{background:rgba(244,241,232,.22)}
@@ -1885,56 +1887,343 @@ function unsharp(ctx, amount) {
   }
   ctx.putImageData(out, 0, 0);
 }
-function autoLevels(d) {
+/* ------------------------------------------------------------
+   photo engine — analysis, white balance, tone curve, local
+   contrast, vibrance, halo-suppressed sharpening
+   ------------------------------------------------------------ */
+function photoAnalyse(d) {
+  const n = d.length >> 2;
   const hist = new Uint32Array(256);
-  const n = d.length / 4;
+  let satS = 0;
+  let wrS = 0, wgS = 0, wbS = 0, wSum = 0;
   for (let i = 0; i < d.length; i += 4) {
-    hist[Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2])]++;
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    hist[(0.299 * r + 0.587 * g + 0.114 * b + 0.5) | 0]++;
+    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    const s = mx ? (mx - mn) / mx : 0;
+    satS += s;
+    const w = (1 - s) * (1 - s) + 0.015;
+    wrS += r * w; wgS += g * w; wbS += b * w; wSum += w;
   }
-  const loTarget = n * 0.006, hiTarget = n * 0.994;
-  let lo = 0, hi = 255, acc = 0;
-  for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= loTarget) { lo = i; break; } }
-  acc = 0;
-  for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc >= n - hiTarget) { hi = i; break; } }
-  if (hi - lo < 24) return;
-  const lut = new Uint8ClampedArray(256);
-  for (let i = 0; i < 256; i++) lut[i] = clamp((i - lo) * 255 / (hi - lo), 0, 255);
+  const pct = p => {
+    let acc = 0;
+    const target = n * p;
+    for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= target) return i; }
+    return 255;
+  };
+  const p1 = pct(0.005), p50 = pct(0.5), p99 = pct(0.995);
+  const wR = wrS / wSum, wG = wgS / wSum, wB = wbS / wSum;
+  const target = (wR + wG + wB) / 3;
+  let gR = clamp(target / Math.max(wR, 1), 0.62, 1.9);
+  let gG = clamp(target / Math.max(wG, 1), 0.62, 1.9);
+  let gB = clamp(target / Math.max(wB, 1), 0.62, 1.9);
+  gR = 1 + (gR - 1) * 0.75;
+  gG = 1 + (gG - 1) * 0.75;
+  gB = 1 + (gB - 1) * 0.75;
+  const luma = 0.299 * gR + 0.587 * gG + 0.114 * gB;
+  gR /= luma; gG /= luma; gB /= luma;
+  const stops = clamp(Math.log2(0.92 / Math.max(p99 / 255, 0.08)), -0.7, 1.5);
+  const projected = (p99 / 255) * Math.pow(2, stops);
+  const hl = projected > 0.94 ? -clamp((projected - 0.94) * 120, 0, 55) : 0;
+  return { hist, p1, p50, p99, meanSat: satS / n, gains: [gR, gG, gB], cast: (wR - wB) / 255, stops, hl };
+}
+function photoToneLUT(o) {
+  const lut = new Float32Array(1024);
+  const exp = Math.pow(2, clamp(o.exposure || 0, -260, 260) / 100 * 2);
+  const levels = o.levels;
+  const lo = levels ? levels.lo : 0;
+  const hi = levels ? Math.max(levels.hi, lo + 0.1) : 1;
+  const range = hi - lo;
+  const mid = levels ? clamp(levels.mid, 0.02, 0.98) : 0.5;
+  const mPos = levels ? clamp((mid - lo) / range, 0.02, 0.98) : 0.5;
+  const gamma = levels ? clamp(Math.log(mid) / Math.log(mPos), 0.5, 1.9) : 1;
+  const k = clamp((o.contrast || 0) / 100, -1, 1);
+  const sh = clamp((o.shadows || 0) / 100, -1, 1);
+  const hl = clamp((o.highlights || 0) / 100, -1, 1);
+  for (let i = 0; i < 1024; i++) {
+    const x = (i / 1023) * exp;
+    let y = levels ? Math.pow(Math.max(0, (x - lo) / range), gamma) : x;
+    if (sh) y += sh * 0.26 * Math.exp(-Math.pow((y - 0.16) / 0.24, 2));
+    if (hl) y += hl * 0.22 * Math.exp(-Math.pow((y - 0.84) / 0.22, 2));
+    if (k > 0) {
+      const s = y * y * (3 - 2 * y);
+      y += (s - y) * k * 0.85;
+    } else if (k < 0) {
+      const s = y * y * (3 - 2 * y);
+      y -= (s - y) * (-k) * 0.7;
+    }
+    lut[i] = y > 0.9 ? 0.9 + 0.1 * Math.tanh((y - 0.9) / 0.1) : y < 0 ? 0 : y;
+  }
+  return lut;
+}
+function photoTone(frame, lut, gains) {
+  const d = frame.data;
+  const gR = gains[0], gG = gains[1], gB = gains[2];
   for (let i = 0; i < d.length; i += 4) {
-    d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]];
+    const r = d[i] * gR, g = d[i + 1] * gG, b = d[i + 2] * gB;
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    let idx = (l * 4.0117) | 0;
+    if (idx < 0) idx = 0; else if (idx > 1023) idx = 1023;
+    const nl = lut[idx] * 255;
+    if (l < 8) {
+      d[i] = nl; d[i + 1] = nl; d[i + 2] = nl;
+      continue;
+    }
+    const s = nl / l;
+    d[i] = photoShoulder(r * s);
+    d[i + 1] = photoShoulder(g * s);
+    d[i + 2] = photoShoulder(b * s);
   }
 }
-function enhanceCanvas(source, o) {
+function photoDenoise(frame, amount) {
+  if (amount <= 0) return;
+  const w = frame.width, h = frame.height, d = frame.data;
+  const n = w * h;
+  const keep = new Uint8Array(n);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const iL = x ? i - 4 : i, iR = x < w - 1 ? i + 4 : i;
+      const iU = y ? i - w * 4 : i, iD = y < h - 1 ? i + w * 4 : i;
+      const gx = Math.abs(d[iL] - d[iR]) + Math.abs(d[iL + 1] - d[iR + 1]) + Math.abs(d[iL + 2] - d[iR + 2]);
+      const gy = Math.abs(d[iU] - d[iD]) + Math.abs(d[iU + 1] - d[iD + 1]) + Math.abs(d[iU + 2] - d[iD + 2]);
+      const edge = gx + gy;
+      keep[y * w + x] = edge >= 48 ? 255 : (edge * 255 / 48) | 0;
+    }
+  }
+  const tmp = new Uint8ClampedArray(n * 4);
+  const blur = new Uint8ClampedArray(n * 4);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = (row + x) * 4;
+      const iL = x ? i - 4 : i, iR = x < w - 1 ? i + 4 : i;
+      tmp[i] = (d[iL] + d[i] + d[iR]) / 3;
+      tmp[i + 1] = (d[iL + 1] + d[i + 1] + d[iR + 1]) / 3;
+      tmp[i + 2] = (d[iL + 2] + d[i + 2] + d[iR + 2]) / 3;
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      const i = (y * w + x) * 4;
+      const iU = y ? i - w * 4 : i, iD = y < h - 1 ? i + w * 4 : i;
+      blur[i] = (tmp[iU] + tmp[i] + tmp[iD]) / 3;
+      blur[i + 1] = (tmp[iU + 1] + tmp[i + 1] + tmp[iD + 1]) / 3;
+      blur[i + 2] = (tmp[iU + 2] + tmp[i + 2] + tmp[iD + 2]) / 3;
+    }
+  }
+  const k = amount / 100;
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const m = k * (1 - keep[p] / 255);
+    if (m <= 0.002) continue;
+    d[i] += (blur[i] - d[i]) * m;
+    d[i + 1] += (blur[i + 1] - d[i + 1]) * m;
+    d[i + 2] += (blur[i + 2] - d[i + 2]) * m;
+  }
+}
+function photoClarity(frame, amount) {
+  if (amount <= 0) return;
+  const w = frame.width, h = frame.height, d = frame.data, n = w * h;
+  const L = new Float32Array(n);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    L[p] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+  }
+  const tx = clamp(Math.round(w / 170), 3, 10);
+  const ty = clamp(Math.round(h / 170), 3, 10);
+  const bx = new Int32Array(tx + 1), by = new Int32Array(ty + 1);
+  for (let i = 0; i <= tx; i++) bx[i] = Math.round(i * w / tx);
+  for (let i = 0; i <= ty; i++) by[i] = Math.round(i * h / ty);
+  const hist = new Uint32Array(tx * ty * 256);
+  const cnt = new Float32Array(tx * ty);
+  for (let tyi = 0; tyi < ty; tyi++) {
+    const y0 = by[tyi], y1 = by[tyi + 1];
+    for (let txi = 0; txi < tx; txi++) {
+      const x0 = bx[txi], x1 = bx[txi + 1];
+      const t = tyi * tx + txi, off = t * 256;
+      cnt[t] = Math.max(1, (x1 - x0) * (y1 - y0));
+      for (let y = y0; y < y1; y++) {
+        const row = y * w;
+        for (let x = x0; x < x1; x++) hist[off + ((L[row + x] * 255 + 0.5) | 0)]++;
+      }
+    }
+  }
+  const luts = new Float32Array(tx * ty * 256);
+  for (let t = 0; t < tx * ty; t++) {
+    const off = t * 256;
+    const limit = Math.max(1, 3 * cnt[t] / 256);
+    let excess = 0;
+    for (let i = 0; i < 256; i++) {
+      const v = hist[off + i];
+      if (v > limit) { excess += v - limit; hist[off + i] = limit; }
+    }
+    const share = excess / 256;
+    let acc = 0;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[off + i] + share;
+      luts[off + i] = acc / cnt[t];
+    }
+  }
+  const k = amount / 100;
+  const tw = w / tx, th = h / ty;
+  for (let y = 0; y < h; y++) {
+    let fy = y / th - 0.5;
+    let y0 = Math.floor(fy), wy = fy - y0;
+    if (y0 < 0) { y0 = 0; wy = 0; } else if (y0 > ty - 2) { y0 = ty - 2; wy = 1; }
+    const row0 = y0 * tx * 256, row1 = (y0 + 1) * tx * 256;
+    for (let x = 0; x < w; x++) {
+      let fx = x / tw - 0.5;
+      let x0 = Math.floor(fx), wx = fx - x0;
+      if (x0 < 0) { x0 = 0; wx = 0; } else if (x0 > tx - 2) { x0 = tx - 2; wx = 1; }
+      const p = y * w + x;
+      const idx = (L[p] * 255 + 0.5) | 0;
+      const a = luts[row0 + x0 * 256 + idx];
+      const b = luts[row0 + (x0 + 1) * 256 + idx];
+      const c = luts[row1 + x0 * 256 + idx];
+      const e = luts[row1 + (x0 + 1) * 256 + idx];
+      const eq = a * (1 - wx) * (1 - wy) + b * wx * (1 - wy) + c * (1 - wx) * wy + e * wx * wy;
+      const nl = L[p] + (eq - L[p]) * k;
+      const i = p * 4;
+      let s = nl / Math.max(L[p], 0.004);
+      if (s > 4) s = 4; else if (s < 0) s = 0;
+      d[i] *= s; d[i + 1] *= s; d[i + 2] *= s;
+    }
+  }
+}
+const PHOTO_ROLLOFF = (() => {
+  const L = new Float32Array(4097);
+  for (let i = 0; i < 4097; i++) {
+    const x = i / 255;
+    L[i] = x <= 0.9 ? i : 255 * (0.9 + 0.1 * Math.tanh((x - 0.9) / 0.1));
+  }
+  return L;
+})();
+function photoShoulder(v) {
+  const i = v | 0;
+  return PHOTO_ROLLOFF[i < 0 ? 0 : i > 4096 ? 4096 : i];
+}
+function photoColour(frame, o) {
+  const d = frame.data;
+  const vib = clamp((o.vibrance || 0) / 100, -1, 1);
+  const sat = clamp((o.saturation || 0) / 100, -1, 1);
+  const skin = !!o.skin;
+  if (!vib && !sat && !skin) return;
+  const vf = vib * 0.9, sf = 1 + sat;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    const s = mx ? (mx - mn) / mx : 0;
+    let f = (1 + vf * (1 - s)) * sf;
+    if (f < 0) f = 0;
+    if (skin && f !== 1) {
+      const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+      const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+      if (cr > 132 && cr < 182 && cb > 78 && cb < 138 && r > g) f = 1 + (f - 1) * 0.4;
+    }
+    if (f === 1) continue;
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    d[i] = photoShoulder(l + (r - l) * f);
+    d[i + 1] = photoShoulder(l + (g - l) * f);
+    d[i + 2] = photoShoulder(l + (b - l) * f);
+  }
+}
+function photoSharpen(frame, amount) {
+  if (amount <= 0) return;
+  const w = frame.width, h = frame.height, d = frame.data, n = w * h;
+  const L = new Float32Array(n);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    L[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  }
+  const tmp = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const l = x ? L[row + x - 1] : L[row + x];
+      const r = x < w - 1 ? L[row + x + 1] : L[row + x];
+      tmp[row + x] = (l + L[row + x] + r) / 3;
+    }
+  }
+  const B = new Float32Array(n);
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      const u = y ? tmp[(y - 1) * w + x] : tmp[y * w + x];
+      const dn = y < h - 1 ? tmp[(y + 1) * w + x] : tmp[y * w + x];
+      B[y * w + x] = (u + tmp[y * w + x] + dn) / 3;
+    }
+  }
+  const k = amount / 100 * 1.6, th = 2.0, th2 = th * 2.8;
+  for (let p = 0; p < n; p++) {
+    const diff = L[p] - B[p];
+    const ad = diff < 0 ? -diff : diff;
+    if (ad < th) continue;
+    const soft = ad >= th2 ? 1 : (ad - th) / (th2 - th);
+    let boost = diff * k * soft;
+    if (boost > 34) boost = 34; else if (boost < -34) boost = -34;
+    const nl = L[p] + boost;
+    if (nl <= 0 || L[p] <= 0) continue;
+    const s = nl / L[p];
+    const i = p * 4;
+    d[i] = photoShoulder(d[i] * s);
+    d[i + 1] = photoShoulder(d[i + 1] * s);
+    d[i + 2] = photoShoulder(d[i + 2] * s);
+  }
+}
+function photoVignette(frame, amount) {
+  const a = clamp(amount / 100, -1, 1);
+  if (!a) return;
+  const w = frame.width, h = frame.height, d = frame.data;
+  const cx = (w - 1) / 2, cy = (h - 1) / 2;
+  const maxD = Math.sqrt(cx * cx + cy * cy) || 1;
+  for (let y = 0; y < h; y++) {
+    const dy = (y - cy) / maxD;
+    for (let x = 0; x < w; x++) {
+      const dx = (x - cx) / maxD;
+      let t = Math.sqrt(dx * dx + dy * dy);
+      t = (t - 0.42) / 0.58;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const f = 1 - a * 0.62 * t * t;
+      const i = (y * w + x) * 4;
+      d[i] *= f; d[i + 1] *= f; d[i + 2] *= f;
+    }
+  }
+}
+function enhanceCanvas(source, o, cached) {
   const c = document.createElement('canvas');
   c.width = source.width; c.height = source.height;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(source, 0, 0);
   const frame = ctx.getImageData(0, 0, c.width, c.height);
-  const d = frame.data;
-  if (o.auto) autoLevels(d);
-
-  const exp = Math.pow(2, (o.exposure || 0) / 100);
-  const con = 1 + (o.contrast || 0) / 100 * 1.15;
-  const sat = 1 + (o.saturation || 0) / 100;
-  const warm = (o.warmth || 0) / 100;
-
-  for (let i = 0; i < d.length; i += 4) {
-    let r = d[i] * exp, g = d[i + 1] * exp, b = d[i + 2] * exp;
-    r = (r - 128) * con + 128;
-    g = (g - 128) * con + 128;
-    b = (b - 128) * con + 128;
-    const l = 0.299 * r + 0.587 * g + 0.114 * b;
-    r = l + (r - l) * sat;
-    g = l + (g - l) * sat;
-    b = l + (b - l) * sat;
-    r *= 1 + 0.12 * warm;
-    g *= 1 + 0.02 * warm;
-    b *= 1 - 0.14 * warm;
-    d[i] = r; d[i + 1] = g; d[i + 2] = b;
-  }
+  const analysis = cached || (o.auto ? photoAnalyse(frame.data) : null);
+  if (o.denoise) photoDenoise(frame, o.denoise);
+  const gains = analysis ? analysis.gains.slice() : [1, 1, 1];
+  const temp = clamp((o.temperature != null ? o.temperature : o.warmth || 0) / 100, -1, 1);
+  const tint = clamp((o.tint || 0) / 100, -1, 1);
+  if (temp) { gains[0] *= 1 + 0.20 * temp; gains[2] *= 1 - 0.22 * temp; }
+  if (tint) { gains[1] *= 1 - 0.14 * tint; }
+  const exposure = (o.exposure || 0) + (analysis ? analysis.stops * 50 : 0);
+  const exp = Math.pow(2, clamp(exposure, -260, 260) / 100 * 2);
+  const lut = photoToneLUT({
+    exposure,
+    contrast: o.contrast,
+    shadows: o.shadows,
+    highlights: (o.highlights || 0) + (analysis ? analysis.hl : 0),
+    levels: analysis ? {
+      lo: clamp(analysis.p1 / 255 * exp, 0, exp * 0.9),
+      hi: clamp(analysis.p99 / 255 * exp, 0.06, exp),
+      mid: clamp(analysis.p50 / 255 * exp, 0.01, exp)
+    } : null
+  });
+  photoTone(frame, lut, gains);
+  if (o.clarity) photoClarity(frame, o.clarity);
+  photoColour(frame, analysis ? Object.assign({}, o, { vibrance: (o.vibrance || 0) + clamp(analysis.stops, 0, 1.5) * 4 }) : o);
+  if (o.sharpen) photoSharpen(frame, o.sharpen);
+  if (o.vignette) photoVignette(frame, o.vignette);
   ctx.putImageData(frame, 0, 0);
-  if (o.sharpen) unsharp(ctx, (o.sharpen / 100) * 1.35);
   return c;
 }
+window.__photoDebug = { photoAnalyse, photoToneLUT, photoTone, photoDenoise, photoClarity, photoColour, photoSharpen, photoVignette };
+
 function mountCompare(stage) {
   stage.innerHTML = '';
   const wrap = el('div', 'canvas-wrap');
@@ -1974,70 +2263,218 @@ function mountCompare(stage) {
 }
 
 const ENHANCE_PRESETS = {
-  auto:     { auto: true, exposure: 0,  contrast: 4,  saturation: 7,  warmth: 0,  sharpen: 28 },
-  natural:  { auto: true, exposure: 0,  contrast: 2,  saturation: 3,  warmth: 2,  sharpen: 16 },
-  vivid:    { auto: true, exposure: 4,  contrast: 14, saturation: 26, warmth: 2,  sharpen: 34 },
-  golden:   { auto: true, exposure: 6,  contrast: 7,  saturation: 12, warmth: 24, sharpen: 22 },
-  cinematic:{ auto: true, exposure: -4, contrast: 20, saturation: -8, warmth: 7,  sharpen: 28 },
-  mono:     { auto: true, exposure: 0,  contrast: 14, saturation: -100, warmth: 0, sharpen: 34 }
+  auto:      { auto:true, exposure:0,  contrast:6,  highlights:-8,  shadows:8,  vibrance:22, saturation:4,   temperature:0,  tint:0,  clarity:30, sharpen:44, denoise:8,  vignette:0,  skin:true },
+  natural:   { auto:true, exposure:0,  contrast:2,  highlights:0,   shadows:4,  vibrance:8,  saturation:2,   temperature:0,  tint:0,  clarity:12, sharpen:18, denoise:10, vignette:0,  skin:true },
+  portrait:  { auto:true, exposure:2,  contrast:3,  highlights:-6,  shadows:10, vibrance:14, saturation:0,   temperature:2,  tint:0,  clarity:8,  sharpen:16, denoise:26, vignette:-6, skin:true },
+  vivid:     { auto:true, exposure:4,  contrast:12, highlights:-6,  shadows:6,  vibrance:42, saturation:12,  temperature:0,  tint:0,  clarity:32, sharpen:40, denoise:10, vignette:0,  skin:true },
+  golden:    { auto:true, exposure:5,  contrast:5,  highlights:-4,  shadows:8,  vibrance:16, saturation:4,   temperature:28, tint:4,  clarity:20, sharpen:24, denoise:10, vignette:0,  skin:true },
+  cinematic: { auto:true, exposure:-4, contrast:18, highlights:-20, shadows:16, vibrance:6,  saturation:-12, temperature:6,  tint:-3, clarity:24, sharpen:26, denoise:12, vignette:12, skin:true },
+  mono:      { auto:true, exposure:0,  contrast:16, highlights:-6,  shadows:8,  vibrance:0,  saturation:-100,temperature:0,  tint:0,  clarity:30, sharpen:36, denoise:12, vignette:8,  skin:false }
 };
+
+function photoHistogram(canvas) {
+  const d = canvas.getContext('2d', { willReadFrequently: true })
+    .getImageData(0, 0, canvas.width, canvas.height).data;
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i += 16) {
+    hist[(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2] + 0.5) | 0]++;
+  }
+  return hist;
+}
+function drawPhotoHistogram(cv, before, after) {
+  const ctx = cv.getContext('2d');
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!before) return;
+  let max = 1;
+  for (let i = 1; i < 255; i++) {
+    if (before[i] > max) max = before[i];
+    if (after && after[i] > max) max = after[i];
+  }
+  const lmax = Math.log1p(max);
+  const bar = w / 256;
+  const plot = (hist, fill) => {
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    for (let i = 0; i < 256; i++) {
+      const v = Math.log1p(hist[i]) / lmax;
+      ctx.lineTo(i * bar, h - v * (h - 3));
+    }
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  };
+  plot(before, 'rgba(20,20,18,.16)');
+  if (after) plot(after, 'rgba(233,79,43,.55)');
+}
+function describePhoto(a) {
+  const t = [];
+  if (a.p50 < 88) t.push('under-lit');
+  else if (a.p50 > 172) t.push('bright');
+  if (a.p99 - a.p1 < 92) t.push('flat contrast');
+  if (a.cast > 0.06) t.push('warm cast');
+  else if (a.cast < -0.06) t.push('cool cast');
+  if (a.meanSat < 0.13) t.push('muted colour');
+  if (!t.length) t.push('balanced');
+  return t.join(' · ');
+}
 
 /* ============================================================
    10 · Photo Enhancer
    ============================================================ */
 function initPhotoEnhance({ stage, side }) {
-  let img = null, src = null, processed = null, choose;
+  let full = null, preview = null, previewSmall = null, processed = null, choose, timer, fastTimer = null, lastFast = 0;
   let beforeC = null, afterC = null;
-  const state = { auto: true, exposure: 0, contrast: 4, saturation: 7, warmth: 0, sharpen: 28 };
-  let timer;
+  let analysis = null, beforeHist = null;
+  let applying = false;
+  const state = {
+    auto: true, exposure: 0, contrast: 6, highlights: -8, shadows: 8,
+    vibrance: 22, saturation: 4, temperature: 0, tint: 0,
+    clarity: 30, sharpen: 44, denoise: 8, vignette: 0, skin: true
+  };
 
   side.innerHTML = '';
   addSection(side, 'Choose a look');
   const presetWrap = addPresets(side, {
     value: 'auto',
-    options: [['auto', 'Auto'], ['natural', 'Natural'], ['vivid', 'Vivid'], ['golden', 'Golden'], ['cinematic', 'Cinema'], ['mono', 'B&W']],
-    onchange: name => {
-      const p = ENHANCE_PRESETS[name];
-      Object.assign(state, p);
-      autoChk.checked = p.auto;
-      exposure.set(p.exposure); contrast.set(p.contrast); saturation.set(p.saturation); warmth.set(p.warmth); sharpen.set(p.sharpen);
-      schedule();
-    }
-  });
-  addSection(side, 'Fine tune');
-  const autoChk = addCheck(side, { label: 'Auto tone (stretch levels first)', value: true, onchange: v => { state.auto = v; schedule(); } });
-  const exposure = addRange(side, { label: 'Exposure', min: -100, max: 100, value: 0, fmt: v => (v > 0 ? '+' : '') + v, oninput: v => { state.exposure = v; manual(); schedule(); } });
-  const contrast = addRange(side, { label: 'Contrast', min: -100, max: 100, value: 4, fmt: v => (v > 0 ? '+' : '') + v, oninput: v => { state.contrast = v; manual(); schedule(); } });
-  const saturation = addRange(side, { label: 'Saturation', min: -100, max: 100, value: 7, fmt: v => (v > 0 ? '+' : '') + v, oninput: v => { state.saturation = v; manual(); schedule(); } });
-  const warmth = addRange(side, { label: 'Warmth', min: -100, max: 100, value: 0, fmt: v => (v > 0 ? '+' : '') + v, oninput: v => { state.warmth = v; manual(); schedule(); } });
-  const sharpen = addRange(side, { label: 'Sharpness', min: 0, max: 100, value: 28, fmt: v => v + '%', oninput: v => { state.sharpen = v; manual(); schedule(); } });
-  addGhost(side, '↺ Choose another image', () => choose && choose());
-  addRun(side, 'Download enhanced JPG', async () => {
-    if (!processed) throw new Error('Pick a photo first.');
-    await downloadCanvas(processed, 'photall-enhanced.jpg', 'image/jpeg', 0.94);
+    options: [['auto', 'Auto'], ['natural', 'Natural'], ['portrait', 'Portrait'], ['vivid', 'Vivid'], ['golden', 'Golden'], ['cinematic', 'Cinema'], ['mono', 'B&W']],
+    onchange: name => applyPreset(name)
   });
 
+  const histField = el('div', 'field');
+  histField.appendChild(el('label', '', 'Histogram — before / after'));
+  const hist = document.createElement('canvas');
+  hist.className = 'hist';
+  hist.width = 620; hist.height = 116;
+  histField.appendChild(hist);
+  side.appendChild(histField);
+  const tags = el('div', 'hist-tags', 'waiting for a photo');
+  side.appendChild(tags);
+
+  addSection(side, 'Light');
+  const autoChk = addCheck(side, { label: 'Auto tone & white balance', value: true, onchange: v => { state.auto = v; manual(); schedule(false); } });
+  const tune = (key, cfg) => {
+    const r = addRange(side, Object.assign({}, cfg, {
+      oninput: v => { state[key] = v; if (applying) return; manual(); schedule(true); }
+    }));
+    r.input.addEventListener('change', () => { if (!applying) schedule(false); });
+    return r;
+  };
+  const exposure = tune('exposure', { label: 'Exposure', min: -100, max: 100, value: 0, fmt: v => (v > 0 ? '+' : '') + v });
+  const contrast = tune('contrast', { label: 'Contrast', min: -100, max: 100, value: 6, fmt: v => (v > 0 ? '+' : '') + v });
+  const highlights = tune('highlights', { label: 'Highlights', min: -100, max: 100, value: -8, fmt: v => (v > 0 ? '+' : '') + v });
+  const shadows = tune('shadows', { label: 'Shadows', min: -100, max: 100, value: 8, fmt: v => (v > 0 ? '+' : '') + v });
+
+  addSection(side, 'Colour');
+  const vibrance = tune('vibrance', { label: 'Vibrance', min: -100, max: 100, value: 22, fmt: v => (v > 0 ? '+' : '') + v });
+  const saturation = tune('saturation', { label: 'Saturation', min: -100, max: 100, value: 4, fmt: v => (v > 0 ? '+' : '') + v });
+  const temperature = tune('temperature', { label: 'Temperature', min: -100, max: 100, value: 0, fmt: v => (v > 0 ? '+' : '') + v });
+  const tint = tune('tint', { label: 'Tint', min: -100, max: 100, value: 0, fmt: v => (v > 0 ? '+' : '') + v });
+  const skinChk = addCheck(side, { label: 'Protect skin tones when saturating', value: true, onchange: v => { state.skin = v; manual(); schedule(false); } });
+
+  addSection(side, 'Detail');
+  const clarity = tune('clarity', { label: 'Clarity (local contrast)', min: 0, max: 100, value: 30, fmt: v => v + '%' });
+  const sharpen = tune('sharpen', { label: 'Sharpness', min: 0, max: 100, value: 44, fmt: v => v + '%' });
+  const denoise = tune('denoise', { label: 'Noise reduction', min: 0, max: 100, value: 8, fmt: v => v + '%' });
+  const vignette = tune('vignette', { label: 'Vignette', min: -100, max: 100, value: 0, fmt: v => (v > 0 ? '+' : '') + v });
+
+  addSection(side, 'Export');
+  const format = addSelect(side, {
+    label: 'Format', value: 'jpg',
+    options: [['jpg', 'JPG'], ['png', 'PNG']],
+    onchange: v => { quality.input.disabled = v === 'png'; }
+  });
+  const size = addSelect(side, {
+    label: 'Long edge', value: '0',
+    options: [['0', 'Original (up to 2600 px)'], ['2400', '2400 px'], ['1600', '1600 px'], ['1080', '1080 px']]
+  });
+  const quality = addRange(side, { label: 'JPG quality', min: 60, max: 100, value: 94, fmt: v => v + '%' });
+
+  addNote(side, '<b>Auto</b> reads the photo first — grey-point white balance, exposure, black and white points — then the tone curve, local contrast and halo-suppressed sharpening run in order. Sliders preview at 1200 px; export renders at full size.');
+  addGhost(side, '↺ Choose another image', () => choose && choose());
+  addRun(side, 'Download enhanced image', async () => {
+    if (!full) throw new Error('Pick a photo first.');
+    const target = +size.value;
+    const work = target ? scaleCanvas(full, Math.min(1, target / Math.max(full.width, full.height))) : full;
+    const out = enhanceCanvas(work, state);
+    if (format.value === 'png') {
+      const blob = await toBlob(out, 'image/png');
+      saveBlob(blob, 'photall-enhanced.png');
+      toast('Saved. ' + fmtBytes(blob.size));
+    } else {
+      await downloadCanvas(out, 'photall-enhanced.jpg', 'image/jpeg', +quality.value / 100);
+    }
+  });
+
+  const sliders = { exposure, contrast, highlights, shadows, vibrance, saturation, temperature, tint, clarity, sharpen, denoise, vignette };
+
+  function applyPreset(name) {
+    const p = ENHANCE_PRESETS[name];
+    if (!p) return;
+    applying = true;
+    Object.assign(state, p);
+    autoChk.checked = state.auto;
+    skinChk.checked = state.skin;
+    for (const k in sliders) if (p[k] != null) sliders[k].set(p[k]);
+    applying = false;
+    schedule(false);
+  }
   function manual() {
+    if (applying) return;
     $$('.preset', presetWrap).forEach(b => b.classList.remove('on'));
   }
-  function schedule() {
-    clearTimeout(timer);
-    timer = setTimeout(render, 110);
+  function schedule(fast) {
+    if (fast) {
+      const now = performance.now();
+      if (now - lastFast >= 150) {
+        lastFast = now;
+        render(true);
+      } else {
+        clearTimeout(fastTimer);
+        fastTimer = setTimeout(() => { lastFast = performance.now(); render(true); }, 150);
+      }
+    } else {
+      clearTimeout(timer);
+      timer = setTimeout(() => render(false), 110);
+    }
   }
-  function render() {
-    if (!src) return;
-    processed = enhanceCanvas(src, state);
-    afterC.width = processed.width; afterC.height = processed.height;
-    afterC.getContext('2d').drawImage(processed, 0, 0);
+  function note(text) {
+    const n = stage.querySelector('.stage-note');
+    if (n) n.textContent = text;
+  }
+  function fastState() {
+    return {
+      auto: state.auto, exposure: state.exposure, contrast: state.contrast,
+      highlights: state.highlights, shadows: state.shadows, vibrance: state.vibrance,
+      saturation: state.saturation, temperature: state.temperature, tint: state.tint,
+      skin: state.skin
+    };
+  }
+  function render(fast) {
+    if (!preview) return;
+    const t0 = performance.now();
+    const src = fast ? previewSmall : preview;
+    processed = enhanceCanvas(src, fast ? fastState() : state, analysis);
+    afterC.width = preview.width; afterC.height = preview.height;
+    afterC.getContext('2d').drawImage(processed, 0, 0, preview.width, preview.height);
+    drawPhotoHistogram(hist, beforeHist, photoHistogram(processed));
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    note(preview.width + ' × ' + preview.height + ' preview · ' + ms + ' ms · ' + (fast ? 'live' : state.auto ? 'auto' : 'manual') + ' tone');
   }
   function start(image) {
-    img = image;
-    src = imageToCanvas(img, 2000);
+    full = imageToCanvas(image, 2600);
+    preview = scaleCanvas(full, Math.min(1, 1000 / Math.max(full.width, full.height)));
+    previewSmall = scaleCanvas(preview, 0.55);
+    analysis = photoAnalyse(preview.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, preview.width, preview.height).data);
+    beforeHist = analysis.hist;
+    tags.textContent = describePhoto(analysis);
     const c = mountCompare(stage);
     beforeC = c.before; afterC = c.after;
-    beforeC.width = src.width; beforeC.height = src.height;
-    beforeC.getContext('2d').drawImage(src, 0, 0);
-    render();
+    beforeC.width = preview.width; beforeC.height = preview.height;
+    beforeC.getContext('2d').drawImage(preview, 0, 0);
+    drawPhotoHistogram(hist, beforeHist, null);
+    render(false);
   }
 
   choose = pickStage(stage, {
